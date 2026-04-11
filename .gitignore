@@ -1,0 +1,14 @@
+# opensrc - source code for packages
+opensrc/
+
+# environment variables
+.env
+
+.data/
+.agent/
+
+AGENTS.md
+
+*.pyc
+*.pyo
+*.__pycache__
