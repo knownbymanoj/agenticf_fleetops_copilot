@@ -74,6 +74,31 @@ PYTHONPATH=. uv run python -m apps.api.db.seed
 ```
 
 ## Next Steps
-- **Phase 2**: PdM Model Training using the Scania Component X dataset in `.data/component_x/`.
+- **Phase 2 (In Progress)**: PdM Model Training using the Scania Component X dataset.
+    - [x] Initial EDA and Sampling (10% of 1.2GB dataset processed).
+    - [ ] Feature Engineering (Latest state + Aggregates).
+    - [ ] Model Training (Multi-class with Cost Matrix).
+
+## Phase 2 Progress & Learnings
+
+### Exploratory Data Analysis (EDA)
+We have implemented `notebooks/01_eda.ipynb` which uses a 10% sample of the full 1.2GB dataset for efficient exploration.
+
+**Key Learnings:**
+- **Class Imbalance**: Approximately **9.65%** of vehicles in the training set require in-study repairs. This necessitates cost-sensitive modeling.
+- **Feature Structure**: Identified 8 numerical counters (e.g., `171_0`, `666_0`) and 6 histogram features with varying bin counts (10 to 36 bins).
+- **Multi-class Reality**: The validation set confirms 5 distinct classes (0-4), where class 4 represents imminent failure.
+- **Data Quality**: Significant missing values (~30k in the 10% sample) indicate sensors are not uniformly reported, requiring robust imputation or model tolerance.
+
+### Executable Outcomes for Feature Engineering (02_feature_engineering.ipynb)
+1. **Windowing/Aggregation**: Extract features per `vehicle_id` including latest readout state, rate of change (deltas), and cumulative stats.
+2. **Histogram Profiling**: Use the full histogram 'fingerprint' as a feature vector rather than individual bins.
+3. **Spec Encoding**: One-hot encode the 8 categorical specifications (`Spec_0` to `Spec_7`).
+
+### Executable Outcomes for Model Training (03_model_training.ipynb)
+1. **Custom Cost Matrix**: Implement the IDA Challenge cost matrix (FN cost = 500, FP cost = 10) in the model evaluation.
+2. **Algorithm Selection**: XGBoost and LightGBM will be used for their handling of missing values and efficient training on large tabular data.
+3. **Validation Strategy**: Use the provided `validation_labels.csv` to tune for cost minimization rather than accuracy.
+
 - **Phase 3**: Fleet Simulator to advance vehicle states and risk scores over time.
 - **Phase 4**: Implementation of Pydantic-AI Agents (FleetMonitor, PdMAgent, Planner).
