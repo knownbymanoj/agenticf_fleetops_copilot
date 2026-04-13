@@ -86,9 +86,17 @@ We have implemented `notebooks/01_eda.ipynb` which uses a 10% sample of the full
 
 **Key Learnings:**
 - **Class Imbalance**: Approximately **9.65%** of vehicles in the training set require in-study repairs. This necessitates cost-sensitive modeling.
-- **Feature Structure**: Identified 8 numerical counters (e.g., `171_0`, `666_0`) and 6 histogram features with varying bin counts (10 to 36 bins).
-- **Multi-class Reality**: The validation set confirms 5 distinct classes (0-4), where class 4 represents imminent failure.
+- **Top Sensors (MI)**: The sensors with the highest mutual information scores are `167_0`, `167_8`, `167_9`, `459_18`, and `459_19`.
+- **Histogram Shifts**: Identified a clear "failure fingerprint" where histogram prefix **167** shows a significant increase (e.g., bin **167_9** shows a **97%** increase) for vehicles nearing failure.
 - **Data Quality**: Significant missing values (~30k in the 10% sample) indicate sensors are not uniformly reported, requiring robust imputation or model tolerance.
+
+### Statistical Methodology: Why Mutual Information?
+
+In Section 3.2 of `01_eda.ipynb`, we replaced hardcoded sensor lists with an automated ranking using `sklearn.feature_selection.mutual_info_classif`. This is powered by a **non-parametric KNN-based entropy estimation** (Ross, 2014) which is critical for this dataset for three reasons:
+
+1.  **Non-Linear Signatures**: Traditional Pearson correlation only detects linear trends. MI captures any statistical dependency, which is vital for detecting complex "U-shaped" sensor behaviors where failure occurs at both extreme high and low operating ranges.
+2.  **No Distribution Bias**: Unlike ANOVA or F-tests, MI makes no assumptions about the data being Gaussian (Normal). Given the zero-inflated and heavily skewed nature ofScania sensor histograms, MI provides a much more robust ranking.
+3.  **Hybrid Data Support**: It naturally handles the relationship between continuous sensor readouts and our discrete binary target (`in_study_repair`) without requiring arbitrary data binning.
 
 ### Executable Outcomes for Feature Engineering (02_feature_engineering.ipynb)
 1. **Windowing/Aggregation**: Extract features per `vehicle_id` including latest readout state, rate of change (deltas), and cumulative stats.
