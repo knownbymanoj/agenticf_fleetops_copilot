@@ -1,11 +1,16 @@
 # opensrc - source code for packages
 opensrc/
+scripts/
+wandb/
 
 # environment variables
 .env
 
 .data/
 .agent/
+.idea/
+.vscode/
+
 
 AGENTS.md
 
