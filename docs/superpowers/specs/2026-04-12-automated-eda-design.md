@@ -1,7 +1,7 @@
 # Design Doc: Automated Sensor EDA for Scania Dataset
 
 ## 1. Goal
-The objective is to improve Section 3.2 of `01_eda.ipynb` by replacing hardcoded numerical sensor lists with an automated feature selection and visualization process. This will help identify which of the 105+ sensors are most predictive of component failure (`in_study_repair`).
+The objective is to improve Section 3.2 of `01_eda.ipynb` by replacing hardcoded numerical sensor lists with an automated feature selection and visualization process. This will help identify which of the 105+ sensors are most predictive of component failure urgency (`class_label` 0-4).
 
 ## 2. Approach
 
