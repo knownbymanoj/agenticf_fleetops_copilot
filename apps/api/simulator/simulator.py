@@ -24,6 +24,8 @@ from apps.api.db.models import (
     Vehicle,
     VehicleRiskSnapshot,
     VehicleStatus,
+    Route,
+    Hub,
 )
 from apps.api.simulator.profiles import get_feature_vector, load_readouts
 
@@ -225,6 +227,131 @@ class FleetSimulator:
             if i < n_ticks - 1:
                 await asyncio.sleep(delay_seconds)
         logger.info("Simulator run complete")
+
+    async def current_state(self) -> list[dict]:
+        """Return a list representing the current simulated fleet state without
+        writing any snapshots to the database.
+
+        Each item contains: vehicle_id, vehicle_code, status, fuel_level_pct,
+        route_progress_pct, component_x_id, current_time_step, and a live
+        prediction (risk_score, risk_class, probabilities, top_features).
+        """
+        out = []
+        async with async_session() as session:
+            vehicles = (await session.execute(select(Vehicle))).scalars().all()
+
+            for vehicle in vehicles:
+                # Ensure mapping exists (assign on-demand)
+                if vehicle.id not in self._vehicle_component_map and self._component_pool:
+                    comp_vid = int(random.choice(self._component_pool))
+                    self._vehicle_component_map[vehicle.id] = comp_vid
+                    # initialize time index near the end
+                    traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step") if not self._readouts.empty else None
+                    if traj is not None and not traj.empty:
+                        start_ts = int(traj["time_step"].iloc[-1])
+                    else:
+                        start_ts = 0
+                    self._vehicle_time_index[vehicle.id] = start_ts
+
+                comp_id = self._vehicle_component_map.get(vehicle.id, 0)
+                current_ts = self._vehicle_time_index.get(vehicle.id, 0)
+
+                feature_dict = get_feature_vector(comp_id or 1, current_ts)
+                pred = self.pdm.predict(feature_dict)
+
+                # enrich with route/hub metadata if available
+                route_info = None
+                if getattr(vehicle, "current_route_id", None):
+                    try:
+                        route = (await session.execute(select(Route).where(Route.id == vehicle.current_route_id))).scalars().first()
+                        if route is not None:
+                            hub_from = (await session.execute(select(Hub).where(Hub.id == route.hub_from_id))).scalars().first()
+                            hub_to = (await session.execute(select(Hub).where(Hub.id == route.hub_to_id))).scalars().first()
+                            route_info = {
+                                "route_id": route.id,
+                                "hub_from": hub_from.name if hub_from else None,
+                                "hub_to": hub_to.name if hub_to else None,
+                                "distance_km": route.distance_km,
+                                "estimated_hours": route.estimated_hours,
+                            }
+                    except Exception:
+                        route_info = None
+
+                out.append({
+                    "vehicle_id": vehicle.id,
+                    "vehicle_code": vehicle.vehicle_code,
+                    "status": vehicle.status.value if vehicle.status is not None else None,
+                    "fuel_level_pct": vehicle.fuel_level_pct,
+                    "route_progress_pct": getattr(vehicle, "route_progress_pct", None),
+                    "component_x_vehicle_id": comp_id,
+                    "current_time_step": current_ts,
+                    "prediction": {
+                        "risk_score": pred.get("risk_score"),
+                        "risk_class": pred.get("risk_class"),
+                        "probabilities": pred.get("probabilities"),
+                    },
+                    "top_features": {k: float(v) for k, v in list(feature_dict.items())[:5]},
+                    "route": route_info,
+                })
+
+        return out
+
+    async def vehicle_state(self, vehicle_code: str) -> dict | None:
+        """Return live state for a single vehicle by vehicle_code."""
+        async with async_session() as session:
+            v = (await session.execute(select(Vehicle).where(Vehicle.vehicle_code == vehicle_code))).scalars().first()
+            if v is None:
+                return None
+
+            # ensure assignment
+            if v.id not in self._vehicle_component_map and self._component_pool:
+                comp_vid = int(random.choice(self._component_pool))
+                self._vehicle_component_map[v.id] = comp_vid
+                traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step") if not self._readouts.empty else None
+                if traj is not None and not traj.empty:
+                    start_ts = int(traj["time_step"].iloc[-1])
+                else:
+                    start_ts = 0
+                self._vehicle_time_index[v.id] = start_ts
+
+            comp_id = self._vehicle_component_map.get(v.id, 0)
+            current_ts = self._vehicle_time_index.get(v.id, 0)
+            feature_dict = get_feature_vector(comp_id or 1, current_ts)
+            pred = self.pdm.predict(feature_dict)
+
+            route_info = None
+            if getattr(v, "current_route_id", None):
+                try:
+                    route = (await session.execute(select(Route).where(Route.id == v.current_route_id))).scalars().first()
+                    if route is not None:
+                        hub_from = (await session.execute(select(Hub).where(Hub.id == route.hub_from_id))).scalars().first()
+                        hub_to = (await session.execute(select(Hub).where(Hub.id == route.hub_to_id))).scalars().first()
+                        route_info = {
+                            "route_id": route.id,
+                            "hub_from": hub_from.name if hub_from else None,
+                            "hub_to": hub_to.name if hub_to else None,
+                            "distance_km": route.distance_km,
+                            "estimated_hours": route.estimated_hours,
+                        }
+                except Exception:
+                    route_info = None
+
+            return {
+                "vehicle_id": v.id,
+                "vehicle_code": v.vehicle_code,
+                "status": v.status.value if v.status is not None else None,
+                "fuel_level_pct": v.fuel_level_pct,
+                "route_progress_pct": getattr(v, "route_progress_pct", None),
+                "component_x_vehicle_id": comp_id,
+                "current_time_step": current_ts,
+                "prediction": {
+                    "risk_score": pred.get("risk_score"),
+                    "risk_class": pred.get("risk_class"),
+                    "probabilities": pred.get("probabilities"),
+                },
+                "top_features": {k: float(v) for k, v in list(feature_dict.items())[:10]},
+                "route": route_info,
+            }
 
 
 if __name__ == "__main__":
