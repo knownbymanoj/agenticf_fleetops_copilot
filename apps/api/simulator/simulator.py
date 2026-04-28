@@ -1,0 +1,259 @@
+"""
+Fleet simulator: advances a small fleet and writes VehicleRiskSnapshot rows.
+
+This implementation is robust to missing ML artifacts: if a champion model is
+not present it falls back to a light heuristic so you can test the simulator
+without the full notebook/model outputs.
+"""
+from __future__ import annotations
+import asyncio
+import logging
+import random
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict
+
+import joblib
+import numpy as np
+import pandas as pd
+from sqlalchemy import select
+
+from apps.api.db.engine import async_session
+from apps.api.db.models import (
+    Vehicle,
+    VehicleRiskSnapshot,
+    VehicleStatus,
+)
+from apps.api.simulator.profiles import get_feature_vector, load_readouts
+
+logger = logging.getLogger(__name__)
+
+MODEL_PATH = Path("apps/api/models/champion_pdm_v1.joblib")
+MODEL_VERSION = "champion_pdm_v1"
+
+
+class PdMInferenceEngine:
+    """Wraps the champion model if available, otherwise uses a heuristic."""
+
+    def __init__(self):
+        self.model = None
+        self.feature_cols = []
+        if MODEL_PATH.exists():
+            try:
+                self.model = joblib.load(MODEL_PATH)
+                logger.info("Loaded PdM model from %s", MODEL_PATH)
+            except Exception as e:
+                logger.exception("Failed to load PdM model: %s", e)
+
+    def predict(self, feature_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a dict with risk_class (int), risk_score (0-1), probabilities (dict).
+
+        If no model is available we approximate a risk score by summing a few
+        features and mapping to classes.
+        """
+        # If model present and it supports predict_proba, use it
+        if self.model is not None:
+            try:
+                # Ensure consistent ordering — if the model expects specific cols
+                # the profiles loader should have set FEATURE_COLS; otherwise rely
+                # on the dict order.
+                X = pd.DataFrame([feature_dict]).fillna(0.0)
+                proba = self.model.predict_proba(X)[0]
+                risk_class = int(np.argmax(proba))
+                risk_score = float(proba[-1])
+                return {"risk_class": risk_class, "risk_score": risk_score, "probabilities": {str(i): float(p) for i, p in enumerate(proba)}}
+            except Exception:
+                logger.exception("Model prediction failed, falling back to heuristic")
+
+        # Heuristic fallback: use top few feature magnitudes to estimate risk
+        vals = np.array([abs(float(v)) for v in list(feature_dict.values())[:12]])
+        score = float(min(0.99, np.tanh(vals.mean() * 2.5)))
+        # map to 0-4 classes
+        if score > 0.80:
+            risk_class = 4
+        elif score > 0.60:
+            risk_class = 3
+        elif score > 0.40:
+            risk_class = 2
+        elif score > 0.20:
+            risk_class = 1
+        else:
+            risk_class = 0
+
+        probs = {str(i): float(0.0) for i in range(5)}
+        probs[str(risk_class)] = 0.9
+        probs["4"] = float(score) if risk_class == 4 else probs["4"]
+        return {"risk_class": risk_class, "risk_score": score, "probabilities": probs}
+
+
+class FleetSimulator:
+    FUEL_BURN_PER_TICK = 0.02  # fuel expressed 0.0-1.0 in DB
+    PROGRESS_PER_TICK = 8.0   # percent points
+    BREAKDOWN_PROBABILITY = 0.005
+    MAINTENANCE_TICKS = 3
+
+    def __init__(self):
+        self.pdm = PdMInferenceEngine()
+        self._maintenance_countdown: dict[str, int] = {}
+        # Component X readouts (test set) pool used to assign degradation profiles
+        self._readouts = load_readouts()
+        self._component_pool = []
+        if not self._readouts.empty:
+            try:
+                self._component_pool = list(self._readouts["vehicle_id"].unique())
+            except Exception:
+                self._component_pool = []
+
+        # In-memory mapping: simulated vehicle.id -> component_x_vehicle_id
+        self._vehicle_component_map: dict[str, int] = {}
+        # Per-vehicle current index into its trajectory (stores actual time_step value)
+        self._vehicle_time_index: dict[str, int] = {}
+
+    async def tick(self) -> Dict[str, Any]:
+        async with async_session() as session:
+            vehicles = (await session.execute(select(Vehicle))).scalars().all()
+            snapshots_written = 0
+            status_changes = []
+
+            for vehicle in vehicles:
+                new_status, snapshot = await self._process_vehicle(vehicle, session)
+                if new_status != vehicle.status:
+                    status_changes.append({"vehicle_code": vehicle.vehicle_code, "from": vehicle.status, "to": new_status})
+                    vehicle.status = new_status
+
+                if snapshot is not None:
+                    session.add(snapshot)
+                    snapshots_written += 1
+
+            await session.commit()
+
+        logger.info("Tick complete — %d snapshots written, %d status changes", snapshots_written, len(status_changes))
+        return {"snapshots_written": snapshots_written, "status_changes": status_changes}
+
+    async def _process_vehicle(self, vehicle: Vehicle, session) -> tuple[str, VehicleRiskSnapshot | None]:
+        # Maintenance countdown
+        if vehicle.status == VehicleStatus.maintenance:
+            remaining = self._maintenance_countdown.get(vehicle.id, 0)
+            if remaining <= 1:
+                self._maintenance_countdown.pop(vehicle.id, None)
+                vehicle.fuel_level_pct = 1.0
+                vehicle.last_maintenance_at = datetime.now(timezone.utc)
+                return VehicleStatus.idle, None
+            else:
+                self._maintenance_countdown[vehicle.id] = remaining - 1
+                return VehicleStatus.maintenance, None
+
+        # Assign a Component X profile to this vehicle (in-memory) if we have test data
+        if vehicle.id not in self._vehicle_component_map and self._component_pool:
+            # sample a component vehicle id from the test pool
+            comp_vid = int(random.choice(self._component_pool))
+            self._vehicle_component_map[vehicle.id] = comp_vid
+            # pick a starting time_step near the end of that vehicle's trajectory to simulate live operation
+            traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step")
+            if not traj.empty:
+                start_idx = max(0, len(traj) - random.randint(5, 20))
+                try:
+                    start_ts = int(traj.iloc[start_idx]["time_step"])
+                except Exception:
+                    start_ts = int(traj["time_step"].iloc[-1])
+                self._vehicle_time_index[vehicle.id] = start_ts
+            else:
+                self._vehicle_time_index[vehicle.id] = 0
+
+        comp_id = self._vehicle_component_map.get(vehicle.id, 0)
+        current_ts = self._vehicle_time_index.get(vehicle.id, 0)
+
+        # Get the feature vector at the vehicle's current time_step
+        feature_dict = get_feature_vector(comp_id or 1, current_ts)
+        # advance the vehicle's internal time index for next tick (if trajectory exists)
+        if comp_id and vehicle.id in self._vehicle_time_index:
+            # step forward to the next available time_step if possible
+            traj = self._readouts[self._readouts["vehicle_id"] == comp_id].sort_values("time_step")
+            if not traj.empty:
+                # find next row index
+                rows = traj[traj["time_step"] > current_ts]
+                if not rows.empty:
+                    self._vehicle_time_index[vehicle.id] = int(rows["time_step"].iloc[0])
+                else:
+                    # stay at last time_step
+                    self._vehicle_time_index[vehicle.id] = int(traj["time_step"].iloc[-1])
+        prediction = self.pdm.predict(feature_dict)
+
+        # Build snapshot
+        snapshot = VehicleRiskSnapshot(
+            id=str(uuid.uuid4()),
+            vehicle_id=vehicle.id,
+            timestamp=datetime.now(timezone.utc),
+            risk_score=float(prediction.get("risk_score", 0.0)),
+            risk_class=int(prediction.get("risk_class", 0)),
+            top_contributing_features={k: float(v) for k, v in list(feature_dict.items())[:5]},
+            model_version=MODEL_VERSION,
+        )
+
+        # Progress & fuel
+        if vehicle.status == VehicleStatus.in_transit:
+            vehicle.route_progress_pct = min(100.0, (getattr(vehicle, "route_progress_pct", 0.0) or 0.0) + self.PROGRESS_PER_TICK)
+            vehicle.fuel_level_pct = max(0.0, (vehicle.fuel_level_pct or 1.0) - self.FUEL_BURN_PER_TICK)
+            if vehicle.route_progress_pct >= 100.0:
+                vehicle.route_progress_pct = 0.0
+                return VehicleStatus.idle, snapshot
+
+        if vehicle.status == VehicleStatus.idle:
+            # dispatch
+            vehicle.route_progress_pct = 0.0
+            return VehicleStatus.in_transit, snapshot
+
+        # Random breakdown
+        if random.random() < self.BREAKDOWN_PROBABILITY:
+            self._maintenance_countdown[vehicle.id] = self.MAINTENANCE_TICKS
+            return VehicleStatus.breakdown, snapshot
+
+        # High-risk escalation -> mark as maintenance to align with existing enums
+        if prediction.get("risk_class", 0) >= 3:
+            # schedule maintenance
+            self._maintenance_countdown[vehicle.id] = self.MAINTENANCE_TICKS
+            return VehicleStatus.maintenance, snapshot
+
+        return vehicle.status, snapshot
+
+    async def run(self, n_ticks: int = 10, delay_seconds: float = 5.0):
+        logger.info("Starting simulator — %d ticks, %.1fs delay", n_ticks, delay_seconds)
+        for i in range(n_ticks):
+            result = await self.tick()
+            logger.info("Tick %d/%d — %s", i + 1, n_ticks, result)
+            if i < n_ticks - 1:
+                await asyncio.sleep(delay_seconds)
+        logger.info("Simulator run complete")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    sim = FleetSimulator()
+    try:
+        asyncio.run(sim.run(n_ticks=5, delay_seconds=1.0))
+    except Exception as e:
+        logger.exception("Simulator run failed (DB may be unreachable): %s", e)
+        # Fallback: run an in-memory demo that does not require DB connectivity
+        async def _demo():
+            from types import SimpleNamespace
+            # create 5 in-memory vehicles
+            demo_vehicles = [SimpleNamespace(id=f"demo-{i}", vehicle_code=f"T{i:02d}", status=VehicleStatus.idle, fuel_level_pct=1.0, route_progress_pct=0.0) for i in range(1, 6)]
+            # assign Component X profiles where available
+            readouts = load_readouts()
+            pool = list(readouts["vehicle_id"].unique()) if not readouts.empty else []
+
+            for v in demo_vehicles:
+                comp_vid = int(random.choice(pool)) if pool else 0
+                # pick a time_step
+                ts = 0
+                if pool:
+                    traj = readouts[readouts["vehicle_id"] == comp_vid].sort_values("time_step")
+                    if not traj.empty:
+                        ts = int(traj["time_step"].iloc[-1])
+                feat = get_feature_vector(comp_vid or 1, ts)
+                pred = sim.pdm.predict(feat)
+                print(f"Demo vehicle {v.vehicle_code} -> comp_id={comp_vid} risk={pred['risk_score']:.3f} class={pred['risk_class']} probs={pred['probabilities']}")
+
+        asyncio.run(_demo())
+
