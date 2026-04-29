@@ -53,6 +53,8 @@ class Vehicle(Base):
     fuel_level_pct = Column(Float, nullable=False)
     odometer_km = Column(Integer, nullable=False)
     last_maintenance_at = Column(DateTime(timezone=True), nullable=True)
+    component_x_vehicle_id = Column(String, nullable=True)
+    component_x_time_step = Column(Integer, nullable=True)
 
 class VehicleRiskSnapshot(Base):
     __tablename__ = "vehicle_risk_snapshots"
