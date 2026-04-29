@@ -1,7 +1,8 @@
 """PdM-related utilities for agents and API endpoints.
 
 This module exposes functions that return the latest risk information for a
-vehicle, or run lightweight inference when no snapshot exists.
+vehicle from the database. For live risk scoring (simulator-based inference),
+use the /api/simulator/vehicle/{code} endpoint or the inspect_vehicle() tool.
 """
 from __future__ import annotations
 from typing import Any, Dict
@@ -11,28 +12,24 @@ from sqlalchemy import select
 
 from apps.api.db.engine import async_session
 from apps.api.db.models import Vehicle, VehicleRiskSnapshot
-from apps.api.simulator.simulator import PdMInferenceEngine
-from apps.api.simulator.profiles import get_feature_vector
 
 
-async def get_failure_risk(vehicle_code_or_id: str) -> Dict[str, Any] | None:
-    """Return the latest failure risk for a vehicle.
+async def get_failure_risk(vehicle_code: str) -> Dict[str, Any] | None:
+    """Return the latest failure risk for a vehicle by vehicle_code.
 
-    If no persisted snapshot exists, attempt to run the PdM inference engine
-    against the Component X trajectory (if available).
+    Looks up persisted risk snapshots. If none exist, returns a safe default.
+    For live risk (simulator-based), use the /api/simulator/vehicle/{code} endpoint
+    or the inspect_vehicle() tool in pydantic_web.py.
     """
     async with async_session() as session:
         v = (
-            await session.execute(select(Vehicle).where(Vehicle.vehicle_code == vehicle_code_or_id))
+            await session.execute(select(Vehicle).where(Vehicle.vehicle_code == vehicle_code))
         ).scalars().first()
-        if v is None:
-            v = (
-                await session.execute(select(Vehicle).where(Vehicle.id == vehicle_code_or_id))
-            ).scalars().first()
 
         if v is None:
             return None
 
+        # Get latest snapshot from DB
         latest = (
             await session.execute(
                 select(VehicleRiskSnapshot)
@@ -53,36 +50,17 @@ async def get_failure_risk(vehicle_code_or_id: str) -> Dict[str, Any] | None:
                 "timestamp": latest.timestamp.isoformat() if latest.timestamp else None,
             }
 
-        # No snapshot — attempt inference using the champion model (or heuristic)
-        try:
-            # try to read a component_x id if present on the vehicle record
-            comp_id = getattr(v, "component_x_vehicle_id", None) or 1
-            # pick the latest time_step available for that comp_id
-            feat = get_feature_vector(int(comp_id), 0)
-            engine = PdMInferenceEngine()
-            pred = engine.predict(feat)
-            return {
-                "vehicle_id": v.id,
-                "vehicle_code": v.vehicle_code,
-                "risk_score": pred.get("risk_score"),
-                "risk_class": pred.get("risk_class"),
-                "probabilities": pred.get("probabilities"),
-                "top_features": {k: float(v) for k, v in list(feat.items())[:5]},
-                "model_version": getattr(engine, "model", None) and getattr(engine, "model").__class__.__name__ or "heuristic",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        except Exception:
-            # last-resort fallback
-            return {
-                "vehicle_id": v.id,
-                "vehicle_code": v.vehicle_code,
-                "risk_score": 0.0,
-                "risk_class": 0,
-                "probabilities": {"0": 1.0},
-                "top_features": {},
-                "model_version": "none",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+        # No snapshot in DB — return safe fallback (do not attempt inference here)
+        return {
+            "vehicle_id": v.id,
+            "vehicle_code": v.vehicle_code,
+            "risk_score": 0.0,
+            "risk_class": 0,
+            "probabilities": {"0": 1.0},
+            "top_features": {},
+            "model_version": "none",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
 
 
 async def rank_vehicles_by_risk(top_n: int = 10) -> list[Dict[str, Any]]:
