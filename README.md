@@ -364,5 +364,13 @@ This reveals **overfitting**: the model learned specific patterns from the train
 **Real Data**: Trained on actual Scania Component X; simulator uses test trajectories
 
 ---
+## Screenshots of chatbot in action
+
+<img width="1461" height="960" alt="image" src="https://github.com/user-attachments/assets/fd9e1c71-52ce-4684-953b-970020993731" />
+<img width="939" height="906" alt="image" src="https://github.com/user-attachments/assets/d4e3d6b3-903f-4e5c-ab2f-e3b4ed4a3681" />
+<img width="776" height="717" alt="image" src="https://github.com/user-attachments/assets/8ce86810-c990-4f01-b476-7957340b2574" />
+<img width="764" height="790" alt="image" src="https://github.com/user-attachments/assets/1be14091-1a89-4948-ae15-3822239aff5f" />
+<img width="673" height="740" alt="image" src="https://github.com/user-attachments/assets/10738e83-f317-4b3c-9524-0ef2f12c35d5" />
+<img width="717" height="742" alt="image" src="https://github.com/user-attachments/assets/04562139-7ca6-4f43-a083-69422fc2589e" />
 
 **Made with ❤️ | FleetOps Copilot | 2026**
