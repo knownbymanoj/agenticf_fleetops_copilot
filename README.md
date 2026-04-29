@@ -1,6 +1,6 @@
 # Scania-Inspired Agentic FleetOps Copilot
 
-A **conversational AI system** for fleet managers that intelligently monitors truck health, predicts component failures using real Scania data, and recommends maintenance + route optimization actions. Built with **pydantic-ai**, **XGBoost**, **FastAPI**, and a **realistic fleet simulator** fed by Component X degradation profiles.
+A **conversational AI system** for fleet managers that intelligently monitors truck health, predicts component failures using real Scania data, and recommends maintenance + route optimization actions. Built with **pydantic-ai**, **langfuse**, **XGBoost**, **FastAPI**, and a **realistic fleet simulator** fed by Component X degradation profiles.
 
 ---
 
@@ -41,38 +41,31 @@ Phase 5: Web UI (pydantic-ai chat interface w/ tool calling)
 
 ---
 
-## 🚀 Quick Start (5 Minutes)
+## 🚀 Quick Start (2 Commands — ~5 Minutes)
 
-### 1. Install
+### 1. Install & Setup
 ```bash
 uv sync
 pip install 'pydantic-ai-slim[web]'
-```
-
-### 2. Setup `.env`
-```bash
-DATABASE_URL=postgresql://user:password@localhost:5432/fleetops
-```
-
-### 3. Database
-```bash
 alembic upgrade head
 python -m apps.api.db.seed
 ```
 
-### 4. Start API (Port 8000)
+### 2. Start Backend API (Port 8000)
 ```bash
 uvicorn apps.api.main:app --reload --port 8000
 ```
 
-### 5. Start Web UI (Port 7932)
+### 3. Start Web UI (Port 7932)
 ```bash
 uvicorn apps.api.agents.pydantic_web:app --reload --port 7932
 ```
 
-Open http://127.0.0.1:7932 and try:
-- **Ask**: "Which trucks are at risk?"
-- **Tool**: Click `get_shap_summary("T01")` to see why truck T01 is risky
+**Open browser**: http://127.0.0.1:7932
+
+**Try these immediately**:
+- Ask: **"Which trucks are at risk?"** → Agent calls `rank_vehicles_by_risk(top_n=5)`
+- Ask: **"Tell me about T17"** → Agent calls `inspect_vehicle("T17")` → Get risk + SHAP explanation + chart
 
 ---
 
@@ -120,13 +113,15 @@ Open http://127.0.0.1:7932 and try:
 
 ### **Phase 4: Agent Orchestration**
 
-`apps/api/agents/copilot.py` — Rule-Based Orchestrator
+`apps/api/agents/copilot.py` — Rule-Based Orchestrator (for non-LLM API calls)
 - Routes queries to appropriate services
 - Ready for LLM integration
 
-`apps/api/agents/pydantic_web.py` — Pydantic-AI Web Tools
-- 6 tools exposed to the pydantic-ai Agent
-- **New**: `get_shap_summary(vehicle_code)` computes SHAP on-demand
+`apps/api/agents/pydantic_web.py` — Pydantic-AI Web Tools (3 focused tools)
+- **`get_fleet_snapshot()`** — All vehicles with live risks
+- **`rank_vehicles_by_risk(top_n)`** — Top N at-risk trucks
+- **`inspect_vehicle(vehicle_code)`** — Comprehensive inspection: risk + SHAP explanation + chart
+- Graceful Langfuse integration: works with or without credentials
 
 ### **Phase 5: FastAPI Backend**
 
@@ -151,27 +146,56 @@ Open http://127.0.0.1:7932 and try:
 
 ---
 
-## 🎮 Web UI Demo
+## 🎮 Web UI Demo — 3 Simple Tools Walkthrough
 
 **URL**: http://127.0.0.1:7932
 
-**Available Tools** (click buttons or ask naturally):
-1. `get_fleet_snapshot()` → All trucks + live risks
-2. `rank_vehicles_by_risk(top_n=5)` → Top 5 at-risk trucks
-3. `get_failure_risk(vehicle_code)` → Risk details for one truck
-4. `explain_risk(vehicle_code)` → Risk history from DB
-5. `get_shap_summary(vehicle_code)` → **SHAP explanation**: top features + bar chart image
+**Available Tools** (optimized for clarity; one tool = one action):
 
-**Example Usage**:
+1. **`get_fleet_snapshot()`** → All vehicles with live risk scores  
+   - Returns: Full fleet state from simulator
+   - Use when: "Which trucks do we have?"
+
+2. **`rank_vehicles_by_risk(top_n=10)`** → Top N at-risk trucks (sorted by risk descending)  
+   - Returns: Vehicle codes + risk scores + risk classes
+   - Use when: "Which trucks need maintenance?" or "Show top 5 risks"
+
+3. **`inspect_vehicle(vehicle_code)`** → **Deep inspection of ONE truck** (the star tool!)  
+   - Returns: 
+     - Live status (fuel %, route progress)
+     - Risk score + class + probabilities
+     - Top 10 features contributing to risk
+     - **SHAP explanation** with top features + bar chart image URL
+   - Use when: "Tell me about truck T17" or "Why is T42 so risky?"
+   - **Perfect for video demo**: Shows risk + explanation in one call
+
+---
+
+### Example Interactive Flow
+
 ```
-User: "Which trucks need maintenance?"
-→ Agent calls rank_vehicles_by_risk(top_n=5)
-→ Returns: T17 (risk=0.78), T42 (risk=0.65), ...
+Question: "Which trucks need maintenance?"
+→ Tool rank_vehicles_by_risk(top_n=5) is called.
+→ Agent returns: T17 (risk=0.78), T42 (risk=0.65), T08 (risk=0.59), ...
 
-User: "Why is T17 so risky?"
-→ Agent calls get_shap_summary("T17")
-→ Returns: top features (time_step=87, 397_3=0.231, ...) + PNG image URL
-→ User clicks image URL → views SHAP bar chart in browser
+Question: "Why is T17 at 78% risk?"
+→ Tool inspect_vehicle("T17") is called.
+→ Tool returns:
+   {
+     "vehicle_code": "T17",
+     "status": "in_transit",
+     "fuel_level_pct": 0.65,
+     "prediction": {"risk_score": 0.78, "risk_class": 4, "probabilities": {...}},
+     "shap_explanation": {
+       "top_shap_features": [
+         {"feature": "time_step", "shap_value": 0.156, ...},
+         {"feature": "397_3", "shap_value": 0.089, ...},
+         ...
+       ],
+       "shap_image_url": "/artifacts/api_models/shap_vehicle_T17.png"
+     }
+   }
+→ Agent summarises with all the relevant information needed.
 ```
 
 ---
@@ -193,12 +217,12 @@ agentic_fleetops_copilot/
 │   │   └── seed.py                    ← Populate 5 hubs, 30 trucks, 8 routes
 │   ├── agents/
 │   │   ├── copilot.py                 ← Rule-based orchestrator
-│   │   └── pydantic_web.py            ← Pydantic-AI web tools (6 functions)
+│   │   └── pydantic_web.py            ← Pydantic-AI web tools (3 focused tools)
 │   ├── services/
-│   │   ├── fleet_service.py           ← Fleet queries
-│   │   └── pdm_service.py             ← PdM inference + SHAP
+│   │   ├── fleet_service.py           ← Fleet queries (DB-backed)
+│   │   └── pdm_service.py             ← PdM DB lookups (no inline inference)
 │   └── simulator/
-│       ├── simulator.py               ← FleetSimulator engine
+│       ├── simulator.py               ← FleetSimulator engine (with refactored helpers)
 │       └── profiles.py                ← Load Component X test features
 │
 ├── models/                            ← Model artifacts
@@ -275,25 +299,34 @@ curl -X POST "http://127.0.0.1:8000/api/simulator/tick?n=3" | jq .
 
 ## ❓ FAQ
 
-**Q: Can I use this without Supabase?**
-A: Yes, for simulator testing: `python -m apps.api.simulator.simulator`
+**Q: Why only 3 tools? What happened to the 6?**
+A: Simplified for interview clarity. The new `inspect_vehicle("T17")` tool does everything: returns risk score + probabilities + top 10 features + SHAP explanation + bar chart URL. One call, one story. Perfect for a video walkthrough.
 
-**Q: How realistic is the fleet simulation?**
-A: Very realistic for a *simulator*. Each truck gets a sampled Component X degradation trajectory. As time ticks, the champion model predicts risk based on real sensor patterns. The model uses learned patterns from 23,550 real trucks—even if it overfits on the test set, it captures genuine degradation signatures. Perfect for demos and development; for production risk scoring, use a cross-validated or ensemble model.
+**Q: Can I use this without a database?**
+A: Yes! The demo runs with the simulator in-memory. Just run the API endpoints — no need for Supabase. Database is only needed if you want to persist snapshots.
+
+**Q: What if Langfuse credentials aren't set?**
+A: The app logs a warning and proceeds without tracing. No crash, no dependency on external services.
+
+**Q: How does SHAP work per-vehicle?**
+A: When you call `inspect_vehicle("T01")`, internally:
+1. Gets T01's current simulated feature vector from the simulator
+2. Loads the champion XGBoost model from disk
+3. Computes SHAP values for those features (top 10 by absolute impact)
+4. Generates a bar chart PNG and returns the URL
+5. Returns everything in one JSON response
 
 **Q: Can I swap the LLM?**
 A: Yes. Edit `apps/api/agents/pydantic_web.py`:
 ```python
-DEFAULT_MODEL = "anthropic:claude-opus"  # or openai:gpt-4o
+DEFAULT_MODEL = 'google-gla:gemini-3.1-flash-lite-preview'  # or openai:gpt-5.5, etc.
 ```
 
-**Q: How does SHAP work per-vehicle?**
-A: When you call `get_shap_summary("T01")`, it:
-1. Gets T01's current simulated feature vector
-2. Loads the champion XGBoost model
-3. Computes SHAP values for those features
-4. Returns top-N features + generates a bar chart PNG
-5. Returns image URL (served from `/artifacts/api_models/shap_vehicle_T01.png`)
+**Q: How realistic is the fleet simulation?**
+A: Very realistic for a *simulator*. Each truck gets a sampled Component X degradation trajectory. As time ticks, the champion model predicts risk based on real sensor patterns. The model uses learned patterns from 23,550 real trucks—even if it overfits on the test set, it captures genuine degradation signatures. Perfect for demos and development; for production risk scoring, use a cross-validated or ensemble model.
+
+**Q: Can I use this without the Scania dataset?**
+A: Yes, with fallbacks. The simulator has a heuristic risk scorer that works without the model. If Component X profiles aren't available, it uses deterministic fallback features. Everything degrades gracefully.
 
 ---
 
