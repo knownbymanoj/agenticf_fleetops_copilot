@@ -9,10 +9,37 @@ from functools import lru_cache
 from pathlib import Path
 import pandas as pd
 from typing import List
+import joblib
 
 DATA_PATH = Path(".data/component_x/proc")
+MODEL_PATH = Path(r"D:\2026\agentic_fleetops_copilot\models\champion_pdm_model.joblib")
 FEATURE_COLS: List[str] = []
 
+
+@lru_cache(maxsize=1)
+def _extract_feature_cols_from_model() -> List[str]:
+    """Extract feature column names from the champion XGBoost model.
+
+    Returns the exact list of features the model was trained on.
+    Falls back to empty list if model is unavailable.
+    """
+    if not MODEL_PATH.exists():
+        return []
+
+    try:
+        model = joblib.load(MODEL_PATH)
+        # XGBoost stores feature names in the booster
+        if hasattr(model, 'get_booster'):
+            booster = model.get_booster()
+            if hasattr(booster, 'feature_names') and booster.feature_names:
+                return list(booster.feature_names)
+        # Fallback: check feature_names_in_ (sklearn convention)
+        if hasattr(model, 'feature_names_in_'):
+            return list(model.feature_names_in_)
+    except Exception:
+        pass
+
+    return []
 
 @lru_cache(maxsize=1)
 def load_readouts() -> pd.DataFrame:
@@ -24,31 +51,38 @@ def load_readouts() -> pd.DataFrame:
     If nothing exists, return an empty dataframe and keep FEATURE_COLS empty.
     """
     global FEATURE_COLS
-    # Prefer the processed test features (represents live/time-series snapshot)
+
+    # Try to extract features from model first
+    model_features = _extract_feature_cols_from_model()
+    if model_features:
+        FEATURE_COLS = model_features
+
+        # Load test data (simpler than train; use as live readouts)
     test_parquet = DATA_PATH / "test_features.parquet"
     parquet_path = DATA_PATH / "train_features.parquet"
-    # legacy/raw path
     csv_path = Path(".data/component_x/data") / "train_operational_readouts.csv"
 
     if test_parquet.exists():
         df = pd.read_parquet(test_parquet)
-        FEATURE_COLS = [c for c in df.columns if c not in ("vehicle_id", "class_label", "time_step")]
+        # If model features not extracted, use parquet columns as fallback
+        if not FEATURE_COLS:
+            FEATURE_COLS = [c for c in df.columns if c not in ("vehicle_id", "class_label", "time_step")]
         return df
 
     if parquet_path.exists():
         df = pd.read_parquet(parquet_path)
-        FEATURE_COLS = [c for c in df.columns if c not in ("vehicle_id", "class_label", "time_step")]
+        if not FEATURE_COLS:
+            FEATURE_COLS = [c for c in df.columns if c not in ("vehicle_id", "class_label", "time_step")]
         return df
 
     if csv_path.exists():
-        # load only a subset of columns to keep memory reasonable
         usecols = ["vehicle_id", "time_step"]
-        # pick up to 12 numeric columns heuristically
         tmp = pd.read_csv(csv_path, nrows=5)
         numeric_cols = [c for c in tmp.columns if c not in usecols][:12]
         usecols.extend(numeric_cols)
         df = pd.read_csv(csv_path, usecols=usecols)
-        FEATURE_COLS = numeric_cols
+        if not FEATURE_COLS:
+            FEATURE_COLS = numeric_cols
         return df
 
     # No data — return empty frame
@@ -93,5 +127,11 @@ def get_feature_vector(component_x_vehicle_id: int, time_step: int) -> dict:
     else:
         row = row.iloc[[-1]]
 
-    return row[FEATURE_COLS].iloc[0].to_dict()
+    # Extract feature dict and pad missing columns with 0.0
+    result = {}
+    row_dict = row[FEATURE_COLS].iloc[0].to_dict()
+    for col in FEATURE_COLS:
+        result[col] = row_dict.get(col, 0.0)
+
+    return result
 
