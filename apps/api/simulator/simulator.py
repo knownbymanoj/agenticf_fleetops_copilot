@@ -150,7 +150,11 @@ class FleetSimulator:
         return comp_id, current_ts
 
     async def _build_route_info(self, vehicle: Vehicle, session) -> dict | None:
-        """Build route metadata (hub from/to, distance, ETA) if vehicle has current_route_id."""
+        """Build route metadata (hub from/to, distance, ETA) if vehicle has current_route_id.
+
+        NOTE: Prefer _build_route_info_cached (batch version) when iterating many
+        vehicles to avoid N+1 queries.
+        """
         if not getattr(vehicle, "current_route_id", None):
             return None
         try:
@@ -168,6 +172,42 @@ class FleetSimulator:
         except Exception:
             pass
         return None
+
+    @staticmethod
+    async def _preload_routes_and_hubs(session) -> tuple[dict, dict]:
+        """Fetch all routes and hubs in two bulk queries.
+
+        Returns (routes_by_id, hubs_by_id) dicts for O(1) lookup per vehicle,
+        eliminating N+1 round trips to the database.
+        """
+        try:
+            all_routes = (await session.execute(select(Route))).scalars().all()
+            all_hubs = (await session.execute(select(Hub))).scalars().all()
+            return (
+                {r.id: r for r in all_routes},
+                {h.id: h for h in all_hubs},
+            )
+        except Exception:
+            return {}, {}
+
+    @staticmethod
+    def _route_info_from_cache(vehicle: Vehicle, routes_by_id: dict, hubs_by_id: dict) -> dict | None:
+        """Build route info dict using pre-fetched route/hub dicts (no DB I/O)."""
+        rid = getattr(vehicle, "current_route_id", None)
+        if not rid:
+            return None
+        route = routes_by_id.get(rid)
+        if route is None:
+            return None
+        hub_from = hubs_by_id.get(route.hub_from_id)
+        hub_to = hubs_by_id.get(route.hub_to_id)
+        return {
+            "route_id": route.id,
+            "hub_from": hub_from.name if hub_from else None,
+            "hub_to": hub_to.name if hub_to else None,
+            "distance_km": route.distance_km,
+            "estimated_hours": route.estimated_hours,
+        }
 
     async def tick(self) -> Dict[str, Any]:
         async with async_session() as session:
@@ -273,27 +313,28 @@ class FleetSimulator:
         """Return a list representing the current simulated fleet state without
         writing any snapshots to the database.
 
-        Each item contains: vehicle_id, vehicle_code, status, fuel_level_pct,
-        route_progress_pct, component_x_id, current_time_step, and a live
-        prediction (risk_score, risk_class, probabilities, top_features).
+        Routes and hubs are bulk-fetched in 2 queries (instead of 3 per vehicle)
+        to avoid N+1 database round trips.
         """
         out = []
         async with async_session() as session:
             vehicles = (await session.execute(select(Vehicle))).scalars().all()
+
+            # Bulk-fetch routes and hubs once — eliminates ~60 sequential DB round trips
+            routes_by_id, hubs_by_id = await self._preload_routes_and_hubs(session)
+
             needs_commit = False
             for vehicle in vehicles:
-                # Ensure profile assigned
                 was_unassigned = not vehicle.component_x_vehicle_id
                 comp_id, current_ts = await self._ensure_profile(vehicle)
 
                 if was_unassigned and vehicle.component_x_vehicle_id:
-                    needs_commit = True  # profile was just assigned, persist it
+                    needs_commit = True
 
                 feature_dict = get_feature_vector(comp_id or 1, current_ts)
                 pred = self.pdm.predict(feature_dict)
 
-                # Get route info using helper
-                route_info = await self._build_route_info(vehicle, session)
+                route_info = self._route_info_from_cache(vehicle, routes_by_id, hubs_by_id)
 
                 out.append({
                     "vehicle_id": vehicle.id,
@@ -323,13 +364,12 @@ class FleetSimulator:
             if v is None:
                 return None
 
-            # Ensure profile assigned using helper
             comp_id, current_ts = await self._ensure_profile(v)
 
             feature_dict = get_feature_vector(comp_id or 1, current_ts)
             pred = self.pdm.predict(feature_dict)
 
-            # Get route info using helper
+            # Single vehicle — use the per-vehicle helper (only 2-3 DB queries)
             route_info = await self._build_route_info(v, session)
 
             return {
