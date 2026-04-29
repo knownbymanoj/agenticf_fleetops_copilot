@@ -112,6 +112,63 @@ class FleetSimulator:
         # Per-vehicle current index into its trajectory (stores actual time_step value)
         self._vehicle_time_index: dict[str, int] = {}
 
+    async def _ensure_profile(self, vehicle: Vehicle) -> tuple[int, int]:
+        """Ensure vehicle has a Component X profile assigned; return (comp_id, current_ts).
+
+        If this is the first time seeing this vehicle, assign a random Component X
+        degradation profile and initialize the time index near the end of that trajectory.
+        Returns the component_x vehicle_id and current time_step.
+        """
+        if vehicle.id not in self._vehicle_component_map:
+            # 1. Check if DB already has an assignment (survives restarts)
+            if vehicle.component_x_vehicle_id:
+                comp_vid = int(vehicle.component_x_vehicle_id)
+                start_ts = vehicle.component_x_time_step or 0
+            elif self._component_pool:
+                # 2. First time ever — assign randomly and WRITE to DB
+                comp_vid = int(random.choice(self._component_pool))
+                # pick a starting time_step near the end of that vehicle's trajectory
+                traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step")
+                start_ts = 0
+                if not traj.empty:
+                    start_idx = max(0, len(traj) - random.randint(5, 20))
+                    try:
+                        start_ts = int(traj.iloc[start_idx]["time_step"])
+                    except Exception:
+                        start_ts = int(traj["time_step"].iloc[-1])
+
+                vehicle.component_x_vehicle_id = str(comp_vid)
+                vehicle.component_x_time_step = start_ts
+            else:
+                comp_vid, start_ts = 0, 0
+
+            self._vehicle_component_map[vehicle.id] = comp_vid
+            self._vehicle_time_index[vehicle.id] = start_ts
+
+        comp_id = self._vehicle_component_map.get(vehicle.id, 0)
+        current_ts = self._vehicle_time_index.get(vehicle.id, 0)
+        return comp_id, current_ts
+
+    async def _build_route_info(self, vehicle: Vehicle, session) -> dict | None:
+        """Build route metadata (hub from/to, distance, ETA) if vehicle has current_route_id."""
+        if not getattr(vehicle, "current_route_id", None):
+            return None
+        try:
+            route = (await session.execute(select(Route).where(Route.id == vehicle.current_route_id))).scalars().first()
+            if route is not None:
+                hub_from = (await session.execute(select(Hub).where(Hub.id == route.hub_from_id))).scalars().first()
+                hub_to = (await session.execute(select(Hub).where(Hub.id == route.hub_to_id))).scalars().first()
+                return {
+                    "route_id": route.id,
+                    "hub_from": hub_from.name if hub_from else None,
+                    "hub_to": hub_to.name if hub_to else None,
+                    "distance_km": route.distance_km,
+                    "estimated_hours": route.estimated_hours,
+                }
+        except Exception:
+            pass
+        return None
+
     async def tick(self) -> Dict[str, Any]:
         async with async_session() as session:
             vehicles = (await session.execute(select(Vehicle))).scalars().all()
@@ -146,25 +203,8 @@ class FleetSimulator:
                 self._maintenance_countdown[vehicle.id] = remaining - 1
                 return VehicleStatus.maintenance, None
 
-        # Assign a Component X profile to this vehicle (in-memory) if we have test data
-        if vehicle.id not in self._vehicle_component_map and self._component_pool:
-            # sample a component vehicle id from the test pool
-            comp_vid = int(random.choice(self._component_pool))
-            self._vehicle_component_map[vehicle.id] = comp_vid
-            # pick a starting time_step near the end of that vehicle's trajectory to simulate live operation
-            traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step")
-            if not traj.empty:
-                start_idx = max(0, len(traj) - random.randint(5, 20))
-                try:
-                    start_ts = int(traj.iloc[start_idx]["time_step"])
-                except Exception:
-                    start_ts = int(traj["time_step"].iloc[-1])
-                self._vehicle_time_index[vehicle.id] = start_ts
-            else:
-                self._vehicle_time_index[vehicle.id] = 0
-
-        comp_id = self._vehicle_component_map.get(vehicle.id, 0)
-        current_ts = self._vehicle_time_index.get(vehicle.id, 0)
+        # Assign a Component X profile to this vehicle (using shared helper)
+        comp_id, current_ts = await self._ensure_profile(vehicle)
 
         # Get the feature vector at the vehicle's current time_step
         feature_dict = get_feature_vector(comp_id or 1, current_ts)
@@ -180,6 +220,7 @@ class FleetSimulator:
                 else:
                     # stay at last time_step
                     self._vehicle_time_index[vehicle.id] = int(traj["time_step"].iloc[-1])
+            vehicle.component_x_time_step = self._vehicle_time_index[vehicle.id]
         prediction = self.pdm.predict(feature_dict)
 
         # Build snapshot
@@ -239,43 +280,20 @@ class FleetSimulator:
         out = []
         async with async_session() as session:
             vehicles = (await session.execute(select(Vehicle))).scalars().all()
-
+            needs_commit = False
             for vehicle in vehicles:
-                # Ensure mapping exists (assign on-demand)
-                if vehicle.id not in self._vehicle_component_map and self._component_pool:
-                    comp_vid = int(random.choice(self._component_pool))
-                    self._vehicle_component_map[vehicle.id] = comp_vid
-                    # initialize time index near the end
-                    traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step") if not self._readouts.empty else None
-                    if traj is not None and not traj.empty:
-                        start_ts = int(traj["time_step"].iloc[-1])
-                    else:
-                        start_ts = 0
-                    self._vehicle_time_index[vehicle.id] = start_ts
+                # Ensure profile assigned
+                was_unassigned = not vehicle.component_x_vehicle_id
+                comp_id, current_ts = await self._ensure_profile(vehicle)
 
-                comp_id = self._vehicle_component_map.get(vehicle.id, 0)
-                current_ts = self._vehicle_time_index.get(vehicle.id, 0)
+                if was_unassigned and vehicle.component_x_vehicle_id:
+                    needs_commit = True  # profile was just assigned, persist it
 
                 feature_dict = get_feature_vector(comp_id or 1, current_ts)
                 pred = self.pdm.predict(feature_dict)
 
-                # enrich with route/hub metadata if available
-                route_info = None
-                if getattr(vehicle, "current_route_id", None):
-                    try:
-                        route = (await session.execute(select(Route).where(Route.id == vehicle.current_route_id))).scalars().first()
-                        if route is not None:
-                            hub_from = (await session.execute(select(Hub).where(Hub.id == route.hub_from_id))).scalars().first()
-                            hub_to = (await session.execute(select(Hub).where(Hub.id == route.hub_to_id))).scalars().first()
-                            route_info = {
-                                "route_id": route.id,
-                                "hub_from": hub_from.name if hub_from else None,
-                                "hub_to": hub_to.name if hub_to else None,
-                                "distance_km": route.distance_km,
-                                "estimated_hours": route.estimated_hours,
-                            }
-                    except Exception:
-                        route_info = None
+                # Get route info using helper
+                route_info = await self._build_route_info(vehicle, session)
 
                 out.append({
                     "vehicle_id": vehicle.id,
@@ -294,6 +312,8 @@ class FleetSimulator:
                     "route": route_info,
                 })
 
+            if needs_commit:
+                await session.commit()
         return out
 
     async def vehicle_state(self, vehicle_code: str) -> dict | None:
@@ -303,38 +323,14 @@ class FleetSimulator:
             if v is None:
                 return None
 
-            # ensure assignment
-            if v.id not in self._vehicle_component_map and self._component_pool:
-                comp_vid = int(random.choice(self._component_pool))
-                self._vehicle_component_map[v.id] = comp_vid
-                traj = self._readouts[self._readouts["vehicle_id"] == comp_vid].sort_values("time_step") if not self._readouts.empty else None
-                if traj is not None and not traj.empty:
-                    start_ts = int(traj["time_step"].iloc[-1])
-                else:
-                    start_ts = 0
-                self._vehicle_time_index[v.id] = start_ts
+            # Ensure profile assigned using helper
+            comp_id, current_ts = await self._ensure_profile(v)
 
-            comp_id = self._vehicle_component_map.get(v.id, 0)
-            current_ts = self._vehicle_time_index.get(v.id, 0)
             feature_dict = get_feature_vector(comp_id or 1, current_ts)
             pred = self.pdm.predict(feature_dict)
 
-            route_info = None
-            if getattr(v, "current_route_id", None):
-                try:
-                    route = (await session.execute(select(Route).where(Route.id == v.current_route_id))).scalars().first()
-                    if route is not None:
-                        hub_from = (await session.execute(select(Hub).where(Hub.id == route.hub_from_id))).scalars().first()
-                        hub_to = (await session.execute(select(Hub).where(Hub.id == route.hub_to_id))).scalars().first()
-                        route_info = {
-                            "route_id": route.id,
-                            "hub_from": hub_from.name if hub_from else None,
-                            "hub_to": hub_to.name if hub_to else None,
-                            "distance_km": route.distance_km,
-                            "estimated_hours": route.estimated_hours,
-                        }
-                except Exception:
-                    route_info = None
+            # Get route info using helper
+            route_info = await self._build_route_info(v, session)
 
             return {
                 "vehicle_id": v.id,
