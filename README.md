@@ -58,7 +58,7 @@ uvicorn apps.api.main:app --reload --port 8000
 
 ### 3. Start Web UI (Port 7932)
 ```bash
-uvicorn apps.api.agents.pydantic_web:app --reload --port 7932
+dotenv -f .env run uvicorn apps.api.agents.pydantic_web:app --reload --port 7932
 ```
 
 **Open browser**: http://127.0.0.1:7932
